@@ -68,9 +68,11 @@
     server_error: 'Server Error'
   };
 
-  /** Your gallery photo stays on your phone; other players see a normal avatar instead. */
+  /** What other players see: your uploaded photo (once the server has it), otherwise a normal avatar. */
   function publicAvatar(id) {
-    return id === 'photo' ? 'av_panther' : id;
+    if (id !== 'photo') return id;
+    const p = SH.store ? SH.store.getProfile() : null;
+    return (p && p.photoRef) || 'av_panther';
   }
 
   function loadPrefs() {
@@ -207,9 +209,10 @@
         SH.store.subscribe(() => {
           const p = SH.store.getProfile();
           this.scheduleProfileUpload();
-          if (this.isOnlineReady() && this.avatarSentFor !== p.selectedAvatar) {
-            this.avatarSentFor = p.selectedAvatar;
-            this.send('profile:update', { avatar: publicAvatar(p.selectedAvatar) });
+          this.maybeUploadPhoto();
+          if (this.isOnlineReady() && this.avatarSentFor !== publicAvatar(p.selectedAvatar)) {
+            this.avatarSentFor = publicAvatar(p.selectedAvatar);
+            this.send('profile:update', { avatar: this.avatarSentFor });
           }
           if (this.state.isHost && this.state.room && this.state.room.status === 'lobby') {
             const s = SH.store.getSettings();
@@ -264,6 +267,29 @@
 
     isOnlineReady() {
       return this.isOpen() && this.state.identity === 'ok';
+    }
+
+    /** https://host of the login server (profile photos are served from there). */
+    httpBase() {
+      try {
+        const u = new URL(this.state.serverUrl || defaultServerUrl());
+        return `${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}`;
+      } catch (e) {
+        return '';
+      }
+    }
+
+    /** Sends a new profile photo to the server (or removes it) so other players see it. */
+    maybeUploadPhoto() {
+      if (!SH.store || !this.isOnlineReady() || this.photoBusy) return;
+      const p = SH.store.getProfile();
+      if (p.photoUpload && !p.photoRef) {
+        this.photoBusy = true;
+        this.send('photo:set', { data: p.photoUpload });
+      } else if (p.photoRemovePending) {
+        this.photoBusy = true;
+        this.send('photo:remove');
+      }
     }
 
     connect() {
@@ -396,7 +422,7 @@
         return;
       }
       const p = SH.store ? SH.store.getProfile() : null;
-      this.avatarSentFor = p ? p.selectedAvatar : null;
+      this.avatarSentFor = p ? publicAvatar(p.selectedAvatar) : null;
       this.send('hello', { session: this.prefs.session, avatar: p ? publicAvatar(p.selectedAvatar) : undefined, appVersion: SH.APP_VERSION || 'dev' });
     }
 
@@ -640,6 +666,25 @@
           this.emit();
           this.reportStats();
           this.fire('signed_in', { user: msg.user, freshLogin });
+          this.photoBusy = false;
+          this.maybeUploadPhoto();
+          break;
+        }
+
+        case 'photo:result': {
+          this.photoBusy = false;
+          if (!SH.store) break;
+          const p = SH.store.getProfile();
+          if (msg.removed) {
+            if (p.photoRemovePending) SH.store.photoUploaded(null, { removed: true });
+          } else if (msg.ok && msg.ref && SH.isPhotoRef && SH.isPhotoRef(msg.ref)) {
+            SH.store.photoUploaded(msg.ref);
+          } else if (!msg.ok) {
+            SH.store.photoUploaded(null, { failed: true });
+            this.fire('photo_result', { ok: false, message: msg.message || 'Your photo couldn’t be saved.' });
+            break;
+          }
+          this.fire('photo_result', { ok: Boolean(msg.ok), removed: Boolean(msg.removed), message: msg.message || '' });
           break;
         }
 

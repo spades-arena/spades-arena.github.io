@@ -587,7 +587,7 @@ function handleRegister(conn, msg) {
     passwordSalt: salt,
     passwordHash: hashPassword(password, salt),
     sessions: [],
-    avatar: String(msg.avatar || 'av_panther').slice(0, 40),
+    avatar: 'av_panther',
     friends: [],
     incoming: [],
     outgoing: [],
@@ -596,6 +596,7 @@ function handleRegister(conn, msg) {
   };
   if (PIN_RE.test(String(msg.pin || ''))) setPin(user, String(msg.pin));
   if (useCode) user.codeLogin = true;
+  user.avatar = cleanAvatar(user, msg.avatar);
   db.users[user.id] = user;
   usernameIndex.set(username.toLowerCase(), user.id);
   log(`registered ${username}`);
@@ -618,7 +619,7 @@ function handleLogin(conn, msg) {
     return sendError(conn, 'bad_credentials', 'Incorrect username, password or code.', 'auth');
   }
   loginFailures.delete(key);
-  if (msg.avatar) user.avatar = String(msg.avatar).slice(0, 40);
+  if (msg.avatar) user.avatar = cleanAvatar(user, msg.avatar);
   attachUser(conn, user, issueSession(user));
 }
 
@@ -627,7 +628,7 @@ function handleHello(conn, msg) {
   if (versionTooOld(msg.appVersion)) return requireUpdate(conn);
   const user = getUser(sessionIndex.get(hashToken(String(msg.session || ''))));
   if (!user) return sendError(conn, 'session_expired', 'Your login session has expired. Please log in again.', 'auth');
-  if (msg.avatar) user.avatar = String(msg.avatar).slice(0, 40);
+  if (msg.avatar) user.avatar = cleanAvatar(user, msg.avatar);
   attachUser(conn, user, null);
 }
 
@@ -742,6 +743,77 @@ function requireRoom(conn) {
   return room;
 }
 
+
+// ============================================================================
+// Profile photos: players upload a small square JPEG; everyone sees it as their avatar.
+// Stored apart from the main account list (one Upstash key per player) so that list stays small.
+// Avatar id for a photo = "photo:<userId>:<version>"; the picture is served at /photo/<userId>?v=<version>.
+// ============================================================================
+const PHOTO_DATA_RE = /^data:image\/jpeg;base64,([A-Za-z0-9+/]+={0,2})$/;
+const PHOTO_MAX_CHARS = 60000; // about 44 KB of JPEG
+const PHOTO_DIR = path.join(DATA_DIR, 'photos');
+const photoCache = new Map(); // userId -> Buffer (most recent at the end)
+const photoKey = (userId) => `spades_photo_${userId}`;
+const photoRef = (user) => (user && user.photoVer ? `photo:${user.id}:${user.photoVer}` : null);
+
+/** Avatar ids from apps: a photo id is only accepted if it is this player's own, current photo. */
+function cleanAvatar(user, raw) {
+  const a = String(raw || '').slice(0, 40);
+  if (a.startsWith('photo')) return photoRef(user) || 'av_panther';
+  return /^[a-z0-9_]{2,40}$/.test(a) ? a : 'av_panther';
+}
+
+function cachePhoto(userId, buf) {
+  photoCache.delete(userId);
+  if (buf) photoCache.set(userId, buf);
+  while (photoCache.size > 300) photoCache.delete(photoCache.keys().next().value);
+}
+
+async function loadPhoto(userId) {
+  if (photoCache.has(userId)) return photoCache.get(userId);
+  let buf = null;
+  try { buf = fs.readFileSync(path.join(PHOTO_DIR, `${userId}.jpg`)); } catch (e) { /* not on this disk */ }
+  if (!buf && cloudEnabled) {
+    try {
+      const res = await fetch(`${CLOUD_URL}/get/${photoKey(userId)}`, { headers: { Authorization: `Bearer ${CLOUD_TOKEN}` } });
+      const body = res.ok ? await res.json() : null;
+      if (body && typeof body.result === 'string') buf = Buffer.from(body.result, 'base64');
+    } catch (e) { log('Photo load failed:', e.message); }
+  }
+  if (buf) cachePhoto(userId, buf);
+  return buf;
+}
+
+function storePhoto(userId, base64) {
+  const buf = base64 ? Buffer.from(base64, 'base64') : null;
+  cachePhoto(userId, buf);
+  try {
+    fs.mkdirSync(PHOTO_DIR, { recursive: true });
+    const file = path.join(PHOTO_DIR, `${userId}.jpg`);
+    if (buf) fs.writeFileSync(file, buf); else fs.rmSync(file, { force: true });
+  } catch (e) { log('Photo save failed:', e.message); }
+  if (!cloudEnabled) return;
+  const req = base64
+    ? fetch(`${CLOUD_URL}/set/${photoKey(userId)}`, { method: 'POST', headers: { Authorization: `Bearer ${CLOUD_TOKEN}` }, body: base64 })
+    : fetch(`${CLOUD_URL}/del/${photoKey(userId)}`, { headers: { Authorization: `Bearer ${CLOUD_TOKEN}` } });
+  req.then((res) => { if (!res.ok) log('Cloud photo save failed: HTTP', res.status); })
+    .catch((e) => log('Cloud photo save failed:', e.message));
+}
+
+/** Everyone who can see this player's avatar gets the new one. */
+function announceAvatar(user) {
+  sendToUser(user.id, 'account:updated', { user: { id: user.id, username: user.username, avatar: user.avatar } });
+  const room = rooms.get(userRoom.get(user.id));
+  if (room) {
+    if (room.match) {
+      const seat = room.match.seatOfUser(user.id);
+      if (seat >= 0) room.match.players[seat].avatar = user.avatar;
+    }
+    broadcastRoom(room);
+  }
+  broadcastPresence(user.id);
+}
+
 const handlers = {
   'account:rename'(conn, msg) {
     const user = getUser(conn.userId);
@@ -817,11 +889,40 @@ const handlers = {
 
   'profile:update'(conn, msg) {
     const user = getUser(conn.userId);
-    user.avatar = String(msg.avatar || user.avatar).slice(0, 40);
+    user.avatar = cleanAvatar(user, msg.avatar || user.avatar);
     saveDbSoon();
     const room = rooms.get(userRoom.get(user.id));
     if (room) broadcastRoom(room);
     broadcastPresence(user.id);
+  },
+
+
+  'photo:set'(conn, msg) {
+    const user = getUser(conn.userId);
+    const reply = (ok, message, ref) => sendTo(conn, 'photo:result', { ok, message, ref: ref || null });
+    const data = String(msg.data || '');
+    const m = PHOTO_DATA_RE.exec(data);
+    if (!m || data.length > PHOTO_MAX_CHARS) return reply(false, 'That photo couldn’t be saved — try a different one.');
+    if (user.photoAt && Date.now() - user.photoAt < 5000) return reply(false, 'Please wait a few seconds before changing your photo again.');
+    user.photoAt = Date.now();
+    user.photoVer = Date.now().toString(36);
+    storePhoto(user.id, m[1]);
+    user.avatar = photoRef(user);
+    saveDbSoon();
+    reply(true, '📷 Your photo is saved — other players can see it now.', user.avatar);
+    announceAvatar(user);
+  },
+
+  'photo:remove'(conn) {
+    const user = getUser(conn.userId);
+    if (!user.photoVer) return;
+    const wasUsing = String(user.avatar || '').startsWith('photo');
+    user.photoVer = null;
+    storePhoto(user.id, null);
+    if (wasUsing) user.avatar = 'av_panther';
+    saveDbSoon();
+    sendTo(conn, 'photo:result', { ok: true, removed: true, ref: null });
+    if (wasUsing) announceAvatar(user);
   },
 
   'room:create'(conn, msg) {
@@ -1317,6 +1418,30 @@ const httpServer = http.createServer((req, res) => {
   if (url.pathname === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
     res.end(JSON.stringify({ ok: true, rooms: rooms.size, online: userConns.size }));
+    return;
+  }
+
+  const photoMatch = /^\/photo\/(u_[a-f0-9]{12})$/.exec(url.pathname);
+  if (photoMatch && req.method === 'GET') {
+    loadPhoto(photoMatch[1]).then((buf) => {
+      if (!buf) {
+        res.writeHead(404, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-cache' });
+        res.end('No photo');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Access-Control-Allow-Origin': '*',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        'X-Content-Type-Options': 'nosniff',
+        // Each new photo gets a new ?v=, so a stored copy never goes stale
+        'Cache-Control': url.searchParams.get('v') ? 'public, max-age=31536000, immutable' : 'no-cache'
+      });
+      res.end(buf);
+    }, () => {
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      res.end('Error');
+    });
     return;
   }
 

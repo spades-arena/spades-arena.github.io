@@ -159,6 +159,9 @@
       net.on('friend_request', (req) => this.showFriendRequestPopup(req));
       net.on('update_required', () => this.checkForUpdate(true));
       net.on('gift_sent', () => { if (this.giftState) this.giftState.historyLoaded = false; if (this.currentScreen === 'gift') this.renderGiftScreen(); });
+      net.on('photo_result', ({ ok, removed, message }) => {
+        if (!removed) this.showToast(message || (ok ? '📷 Photo saved.' : 'Your photo couldn’t be saved.'), ok ? 'success' : 'error');
+      });
       net.on('account_result', ({ ok, message }) => {
         if (!ok) SH.audio.notEnoughFunds();
         this.showToast(message, ok ? 'success' : 'error');
@@ -3998,7 +4001,13 @@
               <span class="stat-pill">🎯 Rounds won <strong>${profile.stats.roundsWon}/${profile.stats.roundsPlayed}</strong></span>
               <span class="stat-pill">🔥 Best streak <strong>${profile.bestStreak || 0}</strong></span>
             </div>
-            ${profile.photo ? '<button type="button" class="chip-btn" id="photo-remove-btn">Remove photo</button>' : '<p class="field-help">Tap 📷 to use a photo from your gallery.</p>'}
+            <div class="photo-actions">
+              <label class="btn-primary btn-sm photo-pick-btn" for="photo-input">📷 ${profile.photo || profile.photoRef ? 'Change photo' : 'Upload your photo'}</label>
+              ${profile.photo || profile.photoRef ? '<button type="button" class="chip-btn" id="photo-remove-btn">Remove photo</button>' : ''}
+            </div>
+            <p class="field-help">${!(profile.photo || profile.photoRef) ? 'Use your own picture as your avatar — other players will see it.'
+              : profile.photoRef ? '✓ Other players see your photo.'
+              : online ? '⏳ Sending your photo so other players can see it…' : 'Log in online so other players can see your photo.'}</p>
           </div>
         </div>
 
@@ -4034,7 +4043,7 @@
             <button type="button" class="btn-secondary btn-sm" data-nav="shop">🛍 Get more</button>
           </div>
           <div class="avatar-grid">
-            ${profile.photo ? `
+            ${profile.photo || profile.photoRef ? `
               <button type="button" class="avatar-card ${profile.selectedAvatar === 'photo' ? 'equipped' : ''}" data-avatar-id="photo">
                 <div class="av-art">${SH.renderAvatarSVG('photo', 60)}</div>
                 <div class="av-name">My Photo</div>
@@ -4127,16 +4136,21 @@
           reader.onload = () => {
             const img = new Image();
             img.onload = () => {
-              const size = 256;
-              const canvas = document.createElement('canvas');
-              canvas.width = size;
-              canvas.height = size;
-              const ctx = canvas.getContext('2d');
-              const side = Math.min(img.width, img.height);
-              ctx.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, size, size);
-              SH.store.setPhoto(canvas.toDataURL('image/jpeg', 0.85));
+              // Square crop from the middle: 256px kept on this device, 160px sent so other players see it
+              const square = (size, quality) => {
+                const canvas = document.createElement('canvas');
+                canvas.width = size;
+                canvas.height = size;
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#000';
+                ctx.fillRect(0, 0, size, size);
+                const side = Math.min(img.width, img.height);
+                ctx.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, size, size);
+                return canvas.toDataURL('image/jpeg', quality);
+              };
+              SH.store.setPhoto(square(256, 0.85), square(160, 0.8));
               SH.audio.uiClick();
-              this.showToast('📷 Profile photo updated!', 'success');
+              this.showToast(online ? '📷 Photo updated — sending it so other players can see it…' : '📷 Profile photo updated!', 'success');
             };
             img.onerror = () => this.showToast('That photo couldn’t be opened — try another.', 'error');
             img.src = reader.result;
@@ -4145,7 +4159,7 @@
         });
       }
       const removePhoto = mount.querySelector('#photo-remove-btn');
-      if (removePhoto) removePhoto.addEventListener('click', () => { SH.audio.uiClick(); SH.store.setPhoto(null); });
+      if (removePhoto) removePhoto.addEventListener('click', () => { SH.audio.uiClick(); SH.store.setPhoto(null); this.showToast('Photo removed.', 'info'); });
 
       const pinForm = mount.querySelector('#pin-form');
       if (pinForm) {

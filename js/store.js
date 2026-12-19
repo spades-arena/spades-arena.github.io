@@ -40,6 +40,9 @@
         coins: 50, // 🦁 Coins
         diamonds: 5, // 💎 Diamonds
         photo: null, // profile picture (small JPEG data URL) chosen from the gallery
+        photoRef: null, // 'photo:<userId>:<version>' once the server has it (then everyone sees it)
+        photoUpload: null, // smaller copy waiting to be sent to the server
+        photoRemovePending: false,
         winStreak: 0,
         bestStreak: 0,
         ownedAvatars: getDefaultFreeIds(),
@@ -153,7 +156,7 @@
         out.coins = real.coins;
         out.diamonds = real.diamonds;
       }
-      out.selectedAvatar = p.selectedAvatar === 'photo' ? (p.lastNonPhotoAvatar || 'av_panther') : p.selectedAvatar;
+      out.selectedAvatar = p.selectedAvatar === 'photo' ? (p.photoRef || p.lastNonPhotoAvatar || 'av_panther') : p.selectedAvatar;
       out.rewardedIds = (p.rewardedIds || []).slice(-60);
       return out;
     }
@@ -194,7 +197,7 @@
     /** Copies the account's saved fields onto this device (no upload needed afterwards). */
     copyFields(data) {
       const p = this.state.profile;
-      const keepPhoto = p.selectedAvatar === 'photo' && p.photo;
+      const keepPhoto = p.selectedAvatar === 'photo' && (p.photo || p.photoRef);
       for (const k of SYNC_FIELDS) {
         if (data[k] === undefined || k === 'coins' || k === 'diamonds') continue;
         if (Array.isArray(p[k]) !== Array.isArray(data[k])) continue;
@@ -204,7 +207,16 @@
       p.ownedCardSkins = Array.from(new Set(['classic', ...(p.ownedCardSkins || [])]));
       p.ownedTableThemes = Array.from(new Set(['emerald', ...(p.ownedTableThemes || [])]));
       if (Array.isArray(data.rewardedIds)) p.rewardedIds = Array.from(new Set([...(p.rewardedIds || []), ...data.rewardedIds])).slice(-200);
-      if (keepPhoto) p.selectedAvatar = 'photo'; // your gallery photo stays on this device
+      const ref = data.selectedAvatar;
+      if (SH.isPhotoRef && SH.isPhotoRef(ref)) {
+        // The account uses an uploaded photo (maybe set on another device): show it here too
+        // (a newer photo still waiting to upload from this device wins)
+        if (p.photoRef !== ref && !p.photoUpload) { p.photo = null; p.photoRef = ref; }
+        p.photoRemovePending = false;
+        p.selectedAvatar = 'photo';
+      } else if (keepPhoto) {
+        p.selectedAvatar = 'photo'; // a photo not uploaded yet stays in use on this device
+      }
       this.dropRetiredItems();
     }
 
@@ -334,7 +346,7 @@
     }
 
     selectOrBuyAvatar(avatarId) {
-      if (avatarId === 'photo' && this.state.profile.photo) {
+      if (avatarId === 'photo' && (this.state.profile.photo || this.state.profile.photoRef)) {
         this.state.profile.selectedAvatar = 'photo';
         this.save();
         return { ok: true, action: 'equipped', message: 'Using your profile photo.' };
@@ -346,6 +358,7 @@
       const owned = this.state.profile.ownedAvatars.includes(avatarId);
       if (owned) {
         this.state.profile.selectedAvatar = avatarId;
+        this.state.profile.lastNonPhotoAvatar = avatarId;
         this.save();
         return { ok: true, action: 'equipped', message: `Equipped "${avatar.name}".` };
       }
@@ -367,6 +380,7 @@
       else this.state.profile.coins -= avatar.price;
       this.state.profile.ownedAvatars.push(avatarId);
       this.state.profile.selectedAvatar = avatarId;
+      this.state.profile.lastNonPhotoAvatar = avatarId;
       this.save();
       const tierName = { mythic: 'Mythic', diamond: 'Diamond', arena: 'Arena' }[avatar.tier] || 'Legendary';
       return {
@@ -653,10 +667,24 @@
     }
 
     /** Profile picture from the gallery (already resized), or null to remove it. */
-    setPhoto(dataUrl) {
-      this.state.profile.photo = dataUrl || null;
-      if (dataUrl) this.state.profile.selectedAvatar = 'photo';
-      else if (this.state.profile.selectedAvatar === 'photo') this.state.profile.selectedAvatar = 'av_panther';
+    setPhoto(dataUrl, uploadUrl = null) {
+      const p = this.state.profile;
+      if (!dataUrl && p.photoRef) p.photoRemovePending = true; // take it off the server too
+      if (dataUrl) p.photoRemovePending = false;
+      p.photo = dataUrl || null;
+      p.photoUpload = dataUrl ? (uploadUrl || null) : null;
+      p.photoRef = null;
+      if (dataUrl) p.selectedAvatar = 'photo';
+      else if (p.selectedAvatar === 'photo') p.selectedAvatar = p.lastNonPhotoAvatar || 'av_panther';
+      this.save();
+    }
+
+    /** The server answered a photo upload / removal. */
+    photoUploaded(ref, { removed = false, failed = false } = {}) {
+      const p = this.state.profile;
+      if (ref) { p.photoRef = ref; p.photoUpload = null; }
+      if (removed) p.photoRemovePending = false;
+      if (failed) p.photoUpload = null;
       this.save();
     }
 

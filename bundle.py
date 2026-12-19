@@ -45,9 +45,10 @@ for asset in ('assets/logo.jpg', 'assets/mark.jpg', 'assets/signature.png'):
 for sub in ('cards', 'avatars'):
     img_dir = root / 'assets' / sub
     if img_dir.is_dir():
-        for f in sorted(img_dir.glob('*.webp')):
+        for f in sorted([*img_dir.glob('*.webp'), *img_dir.glob('*.jpg')]):
             data = base64.b64encode(f.read_bytes()).decode('ascii')
-            js_bundle = js_bundle.replace(f"'assets/{sub}/{f.name}'", f"'data:image/webp;base64,{data}'")
+            mime = 'image/webp' if f.suffix == '.webp' else 'image/jpeg'
+            js_bundle = js_bundle.replace(f"'assets/{sub}/{f.name}'", f"'data:{mime};base64,{data}'")
 
 # Point the app at the free cloud server when building for release (GitHub Actions sets this)
 import os

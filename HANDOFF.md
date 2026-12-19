@@ -190,3 +190,16 @@
 - **Render** was running pre-v1.0.1 server code (PIN sign-ups failed); the user redeployed it on 26 Oct and PIN sign-up is confirmed working. New sign-ups with a 4-digit PIN got "Password Too Short". Fix: Render → spades-royale → **Manual Deploy → Deploy latest commit**. The Deploy Hook is still not set up.
 - `tests/p2p.e2e.mjs` now starts its own local login server, so it no longer depends on Render.
 - Node and gh are in `~/.spades-tools/` (see the memory notes); the system has no `node` on PATH.
+
+## 19 Dec 2026 — real avatars + profile photos everyone sees
+- **Avatars:** the 7 shop avatars (Champion, Strategist, Veteran, Ace, Phantom, Elite, Legend) are now realistic AI portraits.
+  - Made with the free pollinations.ai generator (no account; 1 image per 45 s), cropped to remove its watermark, saved as 256px JPEGs in `assets/avatars/av_*.jpg`.
+  - `bundle.py` now embeds `.jpg` as well as `.webp` avatars.
+  - If a picture is ever missing, a gold/emerald metal emblem is drawn instead (no cartoon faces).
+  - Old Spades Royale avatar ids (free_ace, animals…) now always show as the Black Panther; the cartoon drawing code is gone.
+- **Profile photo:** Profile → "📷 Upload your photo". It's sent to the server, so everyone sees it (table, lobby, friends, leaderboard) and it follows the account to other devices.
+  - Avatar id `photo:<userId>:<version>`; the server only accepts a player's own current photo.
+  - Server: `photo:set` / `photo:remove` messages; `GET /photo/<userId>?v=…` serves the JPEG. Stored in Upstash under `spades_photo_<userId>` (separate from the main account list) and on disk.
+  - If the server is asleep or the photo is gone, the panther shows underneath.
+  - Test: `node tests/photo.e2e.mjs`.
+- ⚠️ **Render must be redeployed** (Manual Deploy → Deploy latest commit) for photos to reach other players. The Deploy Hook is still not set up.
